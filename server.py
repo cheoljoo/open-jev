@@ -37,7 +37,8 @@ _jev: Optional[OpenJev] = None
 def _load():
     global _jev
     os.environ.setdefault("OPENJEV_DTYPE", "bfloat16")
-    _jev = OpenJev.from_pretrained(MODEL_DIR, device=os.environ.get("OPENJEV_DEVICE", "cuda"))
+    _jev = OpenJev.from_pretrained(MODEL_DIR, device=os.environ.get("OPENJEV_DEVICE", "cuda"),
+                                   max_len=int(os.environ.get("OPENJEV_MAX_LEN", "4096")))
 
 
 def auth(authorization: Optional[str] = Header(None)):
