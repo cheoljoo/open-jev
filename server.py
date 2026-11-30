@@ -2,7 +2,9 @@
 import math
 import os
 import sys
+import gc
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -12,6 +14,7 @@ sys.path.insert(0, str(ROOT / "openjev" / "code"))
 from fastapi import Depends, FastAPI, Header, HTTPException  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+import torch  # noqa: E402
 from openjev_decide import OpenJev  # noqa: E402
 
 MODEL_DIR = os.environ.get("OPENJEV_MODEL", str(ROOT / "openjev" / "qwen3.5-4b-nli-v5"))
@@ -33,12 +36,52 @@ _lock = threading.Lock()  # one GPU forward at a time
 _jev: Optional[OpenJev] = None
 
 
-@app.on_event("startup")
-def _load():
+IDLE_SECONDS = int(os.environ.get("OPENJEV_IDLE_SECONDS", "300"))  # unload the model after this many idle seconds (0 = never)
+_last_used = time.monotonic()
+
+
+def _get() -> OpenJev:
+    """Return the model, loading it on demand. Call with _lock held. 503 when the GPU has no room."""
+    global _jev, _last_used
+    if _jev is None:
+        os.environ.setdefault("OPENJEV_DTYPE", "bfloat16")
+        try:
+            _jev = OpenJev.from_pretrained(MODEL_DIR, device=os.environ.get("OPENJEV_DEVICE", "cuda"),
+                                           max_len=int(os.environ.get("OPENJEV_MAX_LEN", "4096")))
+        except torch.cuda.OutOfMemoryError:
+            _free_gpu()
+            raise HTTPException(503, "GPU memory is not available right now; try again later")
+    _last_used = time.monotonic()
+    return _jev
+
+
+def _free_gpu():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def _unload_when_idle():
     global _jev
-    os.environ.setdefault("OPENJEV_DTYPE", "bfloat16")
-    _jev = OpenJev.from_pretrained(MODEL_DIR, device=os.environ.get("OPENJEV_DEVICE", "cuda"),
-                                   max_len=int(os.environ.get("OPENJEV_MAX_LEN", "4096")))
+    while True:
+        time.sleep(15)
+        if IDLE_SECONDS <= 0 or _jev is None:
+            continue
+        with _lock:
+            if _jev is not None and time.monotonic() - _last_used >= IDLE_SECONDS:
+                _jev = None
+                _free_gpu()
+
+
+@app.on_event("startup")
+def _start():
+    threading.Thread(target=_unload_when_idle, daemon=True).start()  # model loads on the first request
+
+
+@app.exception_handler(torch.cuda.OutOfMemoryError)
+def _oom(request, exc):
+    from fastapi.responses import JSONResponse
+    _free_gpu()
+    return JSONResponse({"detail": "GPU out of memory; shorten the input or try again later"}, status_code=503)
 
 
 def auth(authorization: Optional[str] = Header(None)):
@@ -95,7 +138,7 @@ def _run(state, questions: dict[str, Question]) -> dict:
         ids.append(qid)
         qs.append({"type": "noul" if q.type == "noul" else "choice", "instructions": instr, "options": options})
     with _lock:
-        raw = _jev.decide(state, qs)
+        raw = _get().decide(state, qs)
     answers = {}
     for qid, q, r in zip(ids, questions.values(), raw):
         if q.type == "noul":
@@ -114,7 +157,8 @@ def _run(state, questions: dict[str, Question]) -> dict:
 
 @app.get("/health", summary="Server status")
 def health():
-    return {"status": "ok" if _jev else "loading", "model": MODEL_NAME}
+    return {"status": "ok", "model": MODEL_NAME, "loaded": _jev is not None,
+            "idle_unload_seconds": IDLE_SECONDS}
 
 
 @app.post("/v1/systemone", summary="Typed decisions (choice / score / noul)", dependencies=[Depends(auth)])
@@ -142,5 +186,5 @@ def entail(req: NLIRequest):
     import numpy as np
     from modeling_openjev import ENT
     with _lock:
-        p = _jev.ce.predict([(req.premise, h) for h in req.hypotheses])[:, ENT]
+        p = _get().ce.predict([(req.premise, h) for h in req.hypotheses])[:, ENT]
     return {"model": MODEL_NAME, "entailment": [float(x) for x in np.asarray(p)]}

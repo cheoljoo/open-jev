@@ -55,12 +55,15 @@ journalctl --user -u laya -f
 | 환경변수 | 대상 | 기본값 | 설명 |
 |---|---|---|---|
 | `OPENJEV_MAX_LEN` | openjev | 4096 | 한 번에 읽는 토큰 상한. 8192까지 권장 |
+| `OPENJEV_IDLE_SECONDS` | openjev | 300 | 요청이 없으면 이 시간(초) 뒤에 모델을 GPU에서 내림. 0이면 내리지 않음 |
 | `OPENJEV_DEVICE` | openjev | cuda | |
 | `OPENJEV_API_KEY` | openjev | 없음 | 설정하면 `Authorization: Bearer` 필요 |
 | `LAYA_MAX_TOKEN_BUDGET` | laya | 8192 | 요청의 `max_len` 상한 |
 | `LAYA_MAX_CONCURRENT` | laya | 16 | 동시 요청 수 |
 
-`OPENJEV_MAX_LEN`은 `server.py`에 추가한 설정이다(아직 커밋하지 않았다).
+`OPENJEV_MAX_LEN`, `OPENJEV_IDLE_SECONDS`는 `server.py`에 추가한 설정이다.
+
+**유휴 시 GPU 반환 (openjev):** 서버는 모델을 켜 둔 채 시작하지 않고 **첫 요청 때** 올린다. 마지막 요청 후 5분(기본)이 지나면 모델을 내리고 GPU 메모리를 반환한다. `/health`의 `loaded`로 현재 상태를 본다(`/health` 호출은 사용으로 치지 않는다). GPU 여유가 없으면 모델 로딩과 추론에서 메모리 부족이 나더라도 서버는 죽지 않고 HTTP 503을 돌려준다. 다른 프로세스가 GPU를 쓰는 도중에 비켜 주지는 못하고, 내가 쓰지 않는 동안만 반환한다. 처음 호출은 모델 로딩 때문에 느리다.
 
 ## 4. 입력 길이 한도와 잘림 동작
 
